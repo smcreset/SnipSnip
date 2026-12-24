@@ -33,6 +33,7 @@ Run `./make-app.sh` to build `build/SnipSnip.app` (needs Xcode).
 
 - `Sources/SnipSnip`: the app
 - `Sources/SnipSnipCore`: storage, search, previews and clipboard code
+- `AppIcon.icon`: the app icon, which opens in Icon Composer
 - `Sources/snip`: a small command for the same library, run with `swift run snip`
 - `swift test` runs the tests
 - `./make-release.sh` packs the zip for a release

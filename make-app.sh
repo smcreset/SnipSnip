@@ -21,6 +21,9 @@ cp "$products/SnipSnip" "$new/Contents/MacOS/"
 cp -R "$products"/*.bundle "$new/Contents/Resources/" 2>/dev/null || true
 cp LICENSE ACKNOWLEDGEMENTS.txt "$new/Contents/Resources/"
 cp Info.plist "$new/Contents/"
+xcrun actool AppIcon.icon --compile "$new/Contents/Resources" --app-icon AppIcon --platform macosx \
+    --minimum-deployment-target 26.0 --output-partial-info-plist "$work/icon.plist" --errors --warnings >/dev/null
+[ -f "$new/Contents/Resources/AppIcon.icns" ] || { echo "The app icon could not be made" >&2; exit 1; }
 xattr -cr "$new"
 codesign --force --sign - "$new"
 
