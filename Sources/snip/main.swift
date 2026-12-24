@@ -36,12 +36,12 @@ func run() throws {
         }
     case "copy":
         let store = try SnippetStore(folder: folder)
-        let snippets = try store.snippets()
-        guard let number = rest.first.flatMap({ Int($0) }), snippets.indices.contains(number - 1) else {
+        guard let number = rest.first.flatMap({ Int($0) }), number >= 1,
+              let snippet = try store.snippets(SnippetQuery(limit: 1, offset: number - 1)).first else {
             throw SnippetError.notFound
         }
-        try store.content(of: snippets[number - 1].id).write(to: pasteboard)
-        print("Copied “\(snippets[number - 1].title)”")
+        try store.content(of: snippet.id).write(to: pasteboard)
+        print("Copied “\(snippet.title)”")
     default:
         print(usage)
     }

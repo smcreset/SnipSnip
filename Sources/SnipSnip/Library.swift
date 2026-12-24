@@ -20,9 +20,13 @@ final class Library {
     var search = ""
     var isAdding = false
     var folderEdit: FolderEdit?
+    /// Goes up each time Add Snippet is chosen, to reload the clipboard if the sheet is already open.
+    var addRequests = 0
     /// Goes up each time Find is chosen, to move the cursor to the search field.
     var searchRequests = 0
     var problem: String?
+    /// False while the menu bar drawer is closed, so it pauses duplicate database observers.
+    var isActive: Bool
 
     private(set) var snippets: [Snippet] = []
     private(set) var folders: [Folder] = []
@@ -33,22 +37,42 @@ final class Library {
     private(set) var now = Date.now
 
     @ObservationIgnored private var copiedReset: Task<Void, Never>?
+    @ObservationIgnored private var isCheckingOutsideChanges = false
     /// Shared by the library window and the drawer.
     private static let previews = {
         let cache = NSCache<NSUUID, CardPreview>()
         cache.totalCostLimit = 64 * 1024 * 1024
         return cache
     }()
+    private static var loadingPreviews: [Snippet.ID: Task<CardPreview, any Error>] = [:]
 
-    init(store: SnippetStore, section: Section = .all) {
+    init(store: SnippetStore, section: Section = .all, isActive: Bool = true) {
         self.store = store
         self.section = section
+        self.isActive = isActive
+    }
+
+    func requestAddSnippet() {
+        folderEdit = nil
+        isAdding = true
+        addRequests += 1
+    }
+
+    func requestNewFolder() {
+        guard !isAdding, folderEdit == nil else { return }
+        folderEdit = .init()
     }
 
     /// Catches up with the time and with changes made outside the app.
-    func refresh() {
-        now = .now
-        try? store.checkForOutsideChanges()
+    func refresh(updateClock: Bool = true) {
+        if updateClock { now = .now }
+        guard !isCheckingOutsideChanges else { return }
+        isCheckingOutsideChanges = true
+        let store = store
+        Task {
+            defer { isCheckingOutsideChanges = false }
+            try? await Self.checkOutsideChanges(in: store)
+        }
     }
 
     func startOver(in section: Section) {
@@ -99,23 +123,23 @@ final class Library {
 
     // MARK: Folders
 
-    func addFolder(name: String, color: FolderColor) -> Folder? {
-        do { return try store.addFolder(name: name, color: color) } catch {
-            problem = error.localizedDescription
-            return nil
-        }
+    func addFolder(name: String, color: FolderColor) async -> Folder? {
+        var created: Folder?
+        let ok = await report { created = try await Self.createFolder(name: name, color: color, in: store) }
+        return ok ? created : nil
     }
 
-    func update(_ folder: Folder, name: String, color: FolderColor) {
-        do { try store.updateFolder(folder.id, name: name, color: color) } catch { problem = error.localizedDescription }
+    @discardableResult
+    func update(_ folder: Folder, name: String, color: FolderColor) async -> Bool {
+        await report { try await Self.updateFolder(folder.id, name: name, color: color, in: store) }
     }
 
-    func delete(_ folder: Folder) {
-        do { try store.deleteFolder(folder.id) } catch { problem = error.localizedDescription }
+    func delete(_ folder: Folder) async {
+        await report { try await Self.removeFolder(folder.id, from: store) }
     }
 
-    func move(_ ids: [Snippet.ID], to folder: Folder.ID?) {
-        do { try store.move(ids, to: folder) } catch { problem = error.localizedDescription }
+    func move(_ ids: [Snippet.ID], to folder: Folder.ID?) async {
+        await report { try await Self.moveSnippets(ids, to: folder, in: store) }
     }
 
     func drop(_ items: [FolderDrop], into folder: Folder.ID) async {
@@ -127,15 +151,25 @@ final class Library {
             case .file(let url): if url.isFileURL, let content = try? ClipContent(files: [url]) { files.append(content) }
             }
         }
-        if !snippets.isEmpty { move(snippets, to: folder) }
-        await add(files, folder: folder)
+        if !snippets.isEmpty { await move(snippets, to: folder) }
+        if !files.isEmpty { await add(files, folder: folder) }
     }
 
     // MARK: Snippets
 
-    func add(_ contents: [ClipContent], title: String? = nil, folder: Folder.ID? = nil) async {
-        await report {
-            for content in contents { try await Self.save(content, title: title, folder: folder, in: store) }
+    @discardableResult
+    func add(
+        _ contents: [ClipContent], title: String? = nil, folder: Folder.ID? = nil,
+        preparedPreview: (snippetPreview: SnippetPreview, cardPreview: CardPreview)? = nil
+    ) async -> Bool {
+        guard !contents.isEmpty else { return true }
+        return await report {
+            let saved = try await Self.save(
+                contents, title: title, folder: folder,
+                preview: contents.count == 1 ? preparedPreview?.snippetPreview : nil, in: store)
+            if saved.count == 1, let cardPreview = preparedPreview?.cardPreview {
+                Self.cachePreview(cardPreview, for: saved[0].id)
+            }
         }
     }
 
@@ -154,36 +188,85 @@ final class Library {
     }
 
     func delete(_ snippet: Snippet) async {
+        let id = snippet.id
+        Self.loadingPreviews.removeValue(forKey: id)?.cancel()
+        Self.previews.removeObject(forKey: id as NSUUID)
         await report {
-            try store.delete(snippet.id)
-            Self.previews.removeObject(forKey: snippet.id as NSUUID)
+            try await Self.deleteSnippet(id, from: store)
         }
+        Self.loadingPreviews.removeValue(forKey: id)?.cancel()
+        Self.previews.removeObject(forKey: id as NSUUID)
+    }
+
+    private static func cachePreview(_ preview: CardPreview, for id: Snippet.ID) {
+        previews.setObject(preview, forKey: id as NSUUID, cost: preview.cost)
     }
 
     func cachedPreview(of id: Snippet.ID) -> CardPreview? { Self.previews.object(forKey: id as NSUUID) }
 
     func preview(of id: Snippet.ID) async -> CardPreview? {
         if let cached = cachedPreview(of: id) { return cached }
-        guard let preview = try? await Self.loadPreview(of: id, from: store) else { return nil }
-        Self.previews.setObject(preview, forKey: id as NSUUID, cost: preview.cost)
-        return preview
+        let task: Task<CardPreview, any Error>
+        if let existing = Self.loadingPreviews[id] {
+            task = existing
+        } else {
+            let store = store
+            let created = Task { try await Self.loadPreview(of: id, from: store) }
+            Self.loadingPreviews[id] = created
+            task = created
+        }
+        let result = try? await task.value
+        let isStillTracked = Self.loadingPreviews[id] == task
+        if isStillTracked { Self.loadingPreviews.removeValue(forKey: id) }
+        guard let preview = result, isStillTracked, !task.isCancelled else { return nil }
+        Self.cachePreview(preview, for: id)
+        return Task.isCancelled ? nil : preview
     }
 
     @discardableResult
     private func report(_ work: () async throws -> Void) async -> Bool {
         do {
             try await work()
+            problem = nil
             return true
         } catch is CancellationError {} catch { problem = error.localizedDescription }
         return false
     }
 
-    // MARK: Off the main thread, so the window never waits for a large file
+    // MARK: Off the main thread, so the window never waits for disk or SQLite writes
+
+    @concurrent private static func checkOutsideChanges(in store: SnippetStore) async throws {
+        try store.checkForOutsideChanges()
+    }
+
+    @concurrent private static func createFolder(name: String, color: FolderColor, in store: SnippetStore) async throws -> Folder {
+        try store.addFolder(name: name, color: color)
+    }
+
+    @concurrent private static func updateFolder(
+        _ id: Folder.ID, name: String, color: FolderColor, in store: SnippetStore
+    ) async throws {
+        try store.updateFolder(id, name: name, color: color)
+    }
+
+    @concurrent private static func removeFolder(_ id: Folder.ID, from store: SnippetStore) async throws {
+        try store.deleteFolder(id)
+    }
+
+    @concurrent private static func moveSnippets(
+        _ ids: [Snippet.ID], to folder: Folder.ID?, in store: SnippetStore
+    ) async throws {
+        try store.move(ids, to: folder)
+    }
 
     @concurrent private static func save(
-        _ content: ClipContent, title: String?, folder: Folder.ID?, in store: SnippetStore
-    ) async throws {
-        try store.add(content, title: title, folder: folder)
+        _ contents: [ClipContent], title: String?, folder: Folder.ID?, preview: SnippetPreview?, in store: SnippetStore
+    ) async throws -> [Snippet] {
+        try store.add(contents, title: title, folder: folder, preview: preview)
+    }
+
+    @concurrent private static func deleteSnippet(_ id: Snippet.ID, from store: SnippetStore) async throws {
+        try store.delete(id)
     }
 
     @concurrent private static func load(_ id: Snippet.ID, from store: SnippetStore) async throws -> ClipContent {
@@ -195,17 +278,21 @@ final class Library {
     }
 }
 
-/// A preview decoded and ready to draw.
+/// A preview decoded and ready to draw, without retaining the compressed image data.
 nonisolated final class CardPreview: Sendable {
     let image: CGImage?
-    let details: SnippetPreview
+    let pageCount: Int?
+    let duration: Double?
+    let levels: [Double]
 
     init(_ preview: SnippetPreview) {
-        details = preview
+        pageCount = preview.pageCount
+        duration = preview.duration
+        levels = preview.levels
         image = preview.image.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }.flatMap {
             CGImageSourceCreateImageAtIndex($0, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
         }
     }
 
-    var cost: Int { 1024 + (image.map { $0.bytesPerRow * $0.height } ?? 0) }
+    var cost: Int { 1024 + levels.count * 8 + (image.map { $0.bytesPerRow * $0.height } ?? 0) }
 }

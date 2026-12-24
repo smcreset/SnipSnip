@@ -22,9 +22,20 @@ struct DrawerView: View {
         // Lightens the see-through background so text stays easy to read over any window.
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.7))
         .tint(.accent)
-        .task(id: library.query) { await library.followSnippets() }
-        .task { await library.followTotal() }
-        .task { await library.followFolders() }
+        .task(id: library.isActive ? library.query : nil) {
+            guard library.isActive else { return }
+            if !library.search.isEmpty {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+            }
+            await library.followSnippets()
+        }
+        .task(id: library.isActive) {
+            guard library.isActive else { return }
+            async let total: () = library.followTotal()
+            async let folders: () = library.followFolders()
+            _ = await (total, folders)
+        }
     }
 
     private var rail: some View {
@@ -78,13 +89,18 @@ struct DrawerView: View {
     }
 
     private var list: some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(library.snippets) { DrawerRow(snippet: $0, library: library, copied: copied) }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("drawer-top")
+                    ForEach(library.snippets) { DrawerRow(snippet: $0, library: library, copied: copied) }
+                }
+                .padding(.horizontal, 8)
             }
-            .padding(.horizontal, 8)
+            .onChange(of: library.section) { proxy.scrollTo("drawer-top", anchor: .top) }
+            .onChange(of: library.kind) { proxy.scrollTo("drawer-top", anchor: .top) }
+            .onChange(of: library.snippets.first?.id) { proxy.scrollTo("drawer-top", anchor: .top) }
         }
-        .id(library.query) // back to the top whenever something else is shown
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
             if library.isLoaded, library.snippets.isEmpty {
@@ -105,7 +121,14 @@ struct DrawerView: View {
             .buttonStyle(.plain)
             Spacer()
             if let problem = library.problem {
-                Text(problem).font(.subheadline).foregroundStyle(.red).lineLimit(2).help(problem)
+                HStack(spacing: 4) {
+                    Text(problem).font(.subheadline).foregroundStyle(.red).lineLimit(2).help(problem)
+                    Button { library.problem = nil } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss error")
+                }
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
@@ -119,8 +142,9 @@ private struct DrawerRow: View {
     @State private var preview: CardPreview?
 
     var body: some View {
+        let currentPreview = preview ?? library.cachedPreview(of: snippet.id)
         HStack(spacing: 12) {
-            SnippetThumbnail(snippet: snippet, preview: preview ?? library.cachedPreview(of: snippet.id))
+            SnippetThumbnail(snippet: snippet, preview: currentPreview)
             VStack(alignment: .leading, spacing: 3) {
                 Text(snippet.title).font(.headline).lineLimit(1)
                     .truncationMode(snippet.text == nil ? .middle : .tail).help(snippet.title)
@@ -129,7 +153,7 @@ private struct DrawerRow: View {
                         Circle().fill(folder.color.color).frame(width: 8, height: 8).help(folder.name)
                             .accessibilityLabel("In \(folder.name)")
                     }
-                    Text(snippet.details(pageCount: preview?.details.pageCount, now: library.now)).lineLimit(1)
+                    Text(snippet.details(pageCount: currentPreview?.pageCount, now: library.now)).lineLimit(1)
                 }
                 .font(.subheadline).foregroundStyle(.secondary)
             }
@@ -141,7 +165,7 @@ private struct DrawerRow: View {
             if library.copiedID == snippet.id { RoundedRectangle(cornerRadius: 14).fill(.accent.opacity(0.12)) }
         }
         .task(id: snippet.id) {
-            guard snippet.kind != .text else { return }
+            guard snippet.kind != .text, snippet.kind != .other else { return }
             preview = await library.preview(of: snippet.id)
         }
     }
@@ -155,11 +179,13 @@ private struct SnippetThumbnail: View {
         Rectangle().fill(.quinary).overlay(alignment: snippet.kind == .pdf ? .top : .center) { content }
             .frame(width: 76, height: 52)
             .clipShape(.rect(cornerRadius: 9))
+            .contentShape(.rect(cornerRadius: 9))
             .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.separator) }
             .accessibilityHidden(true)
     }
 
     @ViewBuilder private var content: some View {
+        let trimmedText = snippet.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let image = preview?.image {
             if snippet.kind == .pdf {
                 Image(decorative: image, scale: 1).resizable().scaledToFit().frame(width: 38)
@@ -167,19 +193,19 @@ private struct SnippetThumbnail: View {
             } else {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
             }
-        } else if let levels = preview?.details.levels, !levels.isEmpty {
+        } else if let levels = preview?.levels, !levels.isEmpty {
             HStack(spacing: 2) {
                 ForEach(Array(stride(from: 0, to: levels.count, by: 3)), id: \.self) { index in
                     Capsule().fill(.accent).frame(width: 3, height: max(3, 30 * levels[index]))
                 }
             }
-        } else if let text = snippet.text, let color = Color(hexCode: text) {
+        } else if snippet.kind == .text, let color = Color(hexCode: trimmedText) {
             RoundedRectangle(cornerRadius: 8).fill(color).frame(width: 32, height: 32)
-        } else if snippet.kind == .text, let text = snippet.text {
-            Text(text.trimmingCharacters(in: .whitespacesAndNewlines)).font(.system(size: 9.5)).lineLimit(3)
+        } else if snippet.kind == .text, !trimmedText.isEmpty {
+            Text(trimmedText).font(.system(size: 9.5)).lineLimit(3)
                 .padding(.horizontal, 7).padding(.vertical, 6)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else if snippet.kind == .other || preview != nil {
+        } else if snippet.kind == .other || snippet.kind == .text || preview != nil {
             Image(nsImage: PreviewArea.icon(kind: snippet.kind, title: snippet.title)).resizable().scaledToFit().frame(width: 34)
         }
     }

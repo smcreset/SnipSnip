@@ -58,6 +58,16 @@ final class LibraryTests {
         #expect(try search("%") == ["Percent"])
     }
 
+    @Test func mixedWordsAndSymbolsRequireBoth() throws {
+        try add("Learn C++ today", title: "CPP")
+        try add("Learn C today", title: "Plain C")
+        try add("echo $PATH", title: "Path Var")
+        try add("garden path", title: "Walk")
+        #expect(try search("C++") == ["CPP"])
+        #expect(try search("c++") == ["CPP"])
+        #expect(try search("$path") == ["Path Var"])
+    }
+
     @Test func filtersCombineWithSearchAndRecents() throws {
         let image = try ClipContent(items: [.data([.init(type: "public.png", data: makeImage(width: 4, height: 4))])])
         try store.add(image, title: "red old")
@@ -94,6 +104,17 @@ final class LibraryTests {
         let content = try ClipContent(items: [.data([.init(type: "public.png", data: makeImage(width: 3000, height: 1500))])])
         let preview = try store.preview(of: store.add(content).id)
         #expect(size(of: preview.image) == CGSize(width: 640, height: 320))
+    }
+
+    @Test func imagePreviewFallsBackPastUndecodableRepresentation() throws {
+        let svg = Data("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".utf8)
+        let png = try makeImage(width: 40, height: 20)
+        let content = try ClipContent(items: [.data([
+            .init(type: "public.svg-image", data: svg),
+            .init(type: "public.png", data: png),
+        ])])
+        let preview = try store.preview(of: store.add(content).id)
+        #expect(size(of: preview.image) == CGSize(width: 40, height: 20))
     }
 
     @Test func pdfsShowTheirFirstPage() throws {
@@ -133,6 +154,34 @@ final class LibraryTests {
         }
     }
 
+    @Test func stereoRightChannelAudioIsSampled() throws {
+        let url = folder.appending(path: "stereo.wav")
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 2))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000))
+        buffer.frameLength = 16000
+        for index in 0..<16000 {
+            buffer.floatChannelData![0][index] = 0 // silent left channel
+            buffer.floatChannelData![1][index] = index < 8000 ? 0 : sin(Float(index) * 0.3) * 0.5
+        }
+        do { try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer) }
+
+        let preview = try store.preview(of: store.add(ClipContent(files: [url])).id)
+        #expect(preview.levels.count == 36)
+        #expect(preview.levels.first == 0)
+        #expect(try #require(preview.levels.last) > 0.95)
+    }
+
+    @Test func outsideChangesAreDetectedAcrossConnections() async throws {
+        var updates = store.updates(SnippetQuery()).makeAsyncIterator()
+        #expect(try await updates.next()?.isEmpty == true)
+        // An idle check when nothing changed externally succeeds without errors.
+        try store.checkForOutsideChanges()
+        let outside = try SnippetStore(folder: folder.appending(path: "Store"))
+        let added = try outside.add(ClipContent(text: "from cli"))
+        try store.checkForOutsideChanges()
+        #expect(try await updates.next()?.map(\.id) == [added.id])
+    }
+
     @Test func unreadableFilesAreStillSaved() throws {
         for name in ["bad.png", "bad.pdf", "bad.m4a", "empty.wav"] {
             let url = folder.appending(path: name)
@@ -155,5 +204,57 @@ final class LibraryTests {
         let reopened = try SnippetStore(folder: folder.appending(path: "Store"))
         #expect(try reopened.snippets(SnippetQuery(search: "older")).map(\.id) == [id])
         #expect(try size(of: reopened.preview(of: id).image) == CGSize(width: 8, height: 8))
+    }
+
+    @Test func upgradingFromV3KeepsContentPreviewsAndFolders() throws {
+        // A library as 0.4.1 left it: one text snippet in a folder, and one saved image file.
+        let library = folder.appending(path: "Upgraded")
+        let (textID, imageID, folderID) = (UUID(), UUID(), UUID())
+        let longText = "hello " + String(repeating: "x", count: 1000)
+        let imageFolder = library.appending(path: "Files/\(imageID.uuidString)/0")
+        let image = try makeImage(width: 8, height: 8)
+        try FileManager.default.createDirectory(at: imageFolder, withIntermediateDirectories: true)
+        try image.write(to: imageFolder.appending(path: "red.png"))
+        let path = library.appending(path: "Snippets.sqlite").path
+        let old = try DatabaseQueue(path: path)
+        try SnippetStore.migrator.migrate(old, upTo: "v3")
+        try old.write { db in
+            try db.execute(
+                sql: "INSERT INTO folder (id, name, color, createdAt) VALUES (?, 'Work', 'blue', 0)", arguments: [folderID.uuidString])
+            let insert = "INSERT INTO snippet (id, title, kind, text, byteCount, createdAt, folderId) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            try db.execute(sql: insert, arguments: [textID.uuidString, "Greeting", "text", longText, 1006, 1, folderID.uuidString])
+            try db.execute(sql: insert, arguments: [imageID.uuidString, "red.png", "image", nil, image.count, 2, nil])
+            try db.execute(
+                sql: "INSERT INTO representation (snippetId, itemIndex, type, data) VALUES (?, 0, 'public.utf8-plain-text', ?)",
+                arguments: [textID.uuidString, Data(longText.utf8)])
+            try db.execute(
+                sql: "INSERT INTO representation (snippetId, itemIndex, path) VALUES (?, 0, '0/red.png')", arguments: [imageID.uuidString])
+            // A page count no image would get, to tell the saved preview from one made again.
+            try db.execute(
+                sql: "INSERT INTO preview (snippetId, image, pageCount) VALUES (?, ?, 7)", arguments: [imageID.uuidString, image])
+        }
+        try old.close()
+
+        let upgraded = try SnippetStore(folder: library)
+        #expect(try upgraded.snippets().map(\.id) == [imageID, textID])
+        #expect(try upgraded.snippets(SnippetQuery(folder: folderID)).map(\.id) == [textID])
+        #expect(try upgraded.snippets(SnippetQuery(search: "hello")).map(\.text) == [String(longText.prefix(400))])
+        #expect(try upgraded.preview(of: imageID).pageCount == 7)
+        #expect(try upgraded.content(of: textID).items
+            == [.data([.init(type: "public.utf8-plain-text", data: Data(longText.utf8))])])
+        guard case .file(let file) = try upgraded.content(of: imageID).items.first else {
+            Issue.record("Expected the saved file")
+            return
+        }
+        #expect(try Data(contentsOf: file) == image)
+
+        // The other tables must still belong to the replaced one, so deleting cleans them up.
+        try upgraded.delete(imageID)
+        let check = try DatabaseQueue(path: path)
+        try check.read { db in
+            try db.checkForeignKeys()
+            #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM representation") == 1)
+            #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM preview") == 0)
+        }
     }
 }

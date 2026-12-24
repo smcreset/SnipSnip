@@ -80,6 +80,10 @@ final class DrawerController: NSObject, NSWindowDelegate {
 
     // MARK: Opening and closing
 
+    var isVisible: Bool { panel.isVisible }
+
+    func focusSearch() { library.searchRequests += 1 }
+
     @objc private func statusItemClicked() {
         let event = NSApp.currentEvent
         if event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true {
@@ -95,6 +99,7 @@ final class DrawerController: NSObject, NSWindowDelegate {
 
     private func open(takingKeyboard: Bool = true) {
         closeAfterCopy?.cancel()
+        library.isActive = true
         library.refresh()
         panel.setFrame(frame(), display: false)
         if takingKeyboard {
@@ -112,8 +117,9 @@ final class DrawerController: NSObject, NSWindowDelegate {
         closedAt = .now
         panel.orderOut(nil)
         statusItem.button?.highlight(false)
-        // Start fresh next time, on the snippets saved last.
+        // Start fresh next time, on the snippets saved last, and pause background observers.
         library.startOver(in: .recents)
+        library.isActive = false
     }
 
     /// Leaves time to see that it worked, then returns the keyboard to the app being pasted into.
@@ -151,11 +157,28 @@ final class DrawerController: NSObject, NSWindowDelegate {
     }
 
     @objc private func openLibrary() { app?.showLibrary() }
-    @objc private func addSnippet() { app?.addSnippet() }
+    @objc fileprivate func addSnippet() { app?.addSnippet() }
 }
 
 /// Takes the keyboard for searching without making SnipSnip the active app.
 private final class DrawerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) { (delegate as? DrawerController)?.close() }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
+            switch key {
+            case "f":
+                (delegate as? DrawerController)?.focusSearch()
+                return true
+            case "n":
+                (delegate as? DrawerController)?.addSnippet()
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
