@@ -26,14 +26,12 @@ struct SnipSnipApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Add Snippet…") { delegate.addSnippet() }
                     .keyboardShortcut("n")
-                Button("New Folder…") {
-                    delegate.showLibrary()
-                    try? delegate.library.get().folderEdit = .init()
-                }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
+                Button("New Folder…") { delegate.newFolder() }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .disabled((try? delegate.library.get()).map { $0.isAdding || $0.folderEdit != nil } ?? true)
             }
             CommandGroup(after: .textEditing) {
-                Button("Find") { try? delegate.library.get().searchRequests += 1 }
+                Button("Find") { delegate.find() }
                     .keyboardShortcut("f")
             }
         }
@@ -48,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let store = try? library.get().store else { return }
-        drawer = DrawerController(library: Library(store: store, section: .recents), app: self)
+        drawer = DrawerController(library: Library(store: store, section: .recents, isActive: false), app: self)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -68,7 +66,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func addSnippet() {
         showLibrary()
-        try? library.get().isAdding = true
+        try? library.get().requestAddSnippet()
+    }
+
+    func newFolder() {
+        showLibrary()
+        try? library.get().requestNewFolder()
+    }
+
+    func find() {
+        if drawer?.isVisible == true {
+            drawer?.focusSearch()
+        } else {
+            try? library.get().searchRequests += 1
+        }
     }
 
     /// Only SwiftUI can reopen its window, so it hands over the way to do that.

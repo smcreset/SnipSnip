@@ -19,18 +19,34 @@ public struct SnippetPreview: Sendable, Equatable {
     /// Reads and decodes the content, so call it off the main thread.
     /// Content that can't be read gives an empty preview.
     public init(of content: ClipContent) {
-        guard let item = content.items.first(where: { $0.kind == content.kind }) else { return }
-        switch content.kind {
-        case .image: image = item.data(for: .image).flatMap(Self.thumbnail)
-        case .pdf: item.data(for: .pdf).map { readPDF($0) }
-        case .audio: try? readAudio(item)
+        let kind = content.kind
+        guard kind != .text, kind != .other,
+              let item = content.items.first(where: { $0.kind == kind }) else { return }
+        switch kind {
+        case .image: readImage(item)
+        case .pdf: readPDF(item)
+        case .audio: readAudio(item)
         case .text, .other: break
         }
     }
 
-    private static func thumbnail(of data: Data) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+    private mutating func readImage(_ item: ClipContent.Item) {
+        switch item {
+        case .file(let url):
+            let resolved = ClipContent.resolveFile(url)
+            image = CGImageSourceCreateWithURL(resolved as CFURL, nil).flatMap(Self.thumbnail)
+        case .data(let representations):
+            for representation in representations where UTType(representation.type)?.conforms(to: .image) == true {
+                if let thumb = CGImageSourceCreateWithData(representation.data as CFData, nil).flatMap(Self.thumbnail) {
+                    image = thumb
+                    break
+                }
+            }
+        }
+    }
+
+    private static func thumbnail(of source: CGImageSource) -> Data? {
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
                   kCGImageSourceThumbnailMaxPixelSize: longestSide,
@@ -47,8 +63,23 @@ public struct SnippetPreview: Sendable, Equatable {
         return CGImageDestinationFinalize(destination) ? result as Data : nil
     }
 
-    private mutating func readPDF(_ data: Data) {
-        guard let provider = CGDataProvider(data: data as CFData), let document = CGPDFDocument(provider) else { return }
+    private mutating func readPDF(_ item: ClipContent.Item) {
+        switch item {
+        case .file(let url):
+            let resolved = ClipContent.resolveFile(url)
+            if let document = CGPDFDocument(resolved as CFURL) { renderPDF(document) }
+        case .data(let representations):
+            for representation in representations where UTType(representation.type)?.conforms(to: .pdf) == true {
+                if let provider = CGDataProvider(data: representation.data as CFData),
+                   let document = CGPDFDocument(provider), document.numberOfPages > 0 {
+                    renderPDF(document)
+                    break
+                }
+            }
+        }
+    }
+
+    private mutating func renderPDF(_ document: CGPDFDocument) {
         pageCount = document.numberOfPages
         guard let page = document.page(at: 1) else { return }
         var size = page.getBoxRect(.cropBox).size
@@ -68,45 +99,71 @@ public struct SnippetPreview: Sendable, Equatable {
         image = context.makeImage().flatMap(Self.encode)
     }
 
-    private mutating func readAudio(_ item: ClipContent.Item) throws {
-        var temporary: URL?
-        defer { temporary.map { try? FileManager.default.removeItem(at: $0) } }
-        let url: URL
-        if case .file(let file) = item {
-            url = file
-        } else {
-            guard let data = item.data(for: .audio) else { return }
-            url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            temporary = url
-            try data.write(to: url)
+    private mutating func readAudio(_ item: ClipContent.Item) {
+        switch item {
+        case .file(let url):
+            try? readAudio(at: ClipContent.resolveFile(url))
+        case .data(let representations):
+            for representation in representations where Self.isAudio(representation.type) {
+                let ext = UTType(representation.type)?.preferredFilenameExtension
+                let name = ext.map { "\(UUID().uuidString).\($0)" } ?? UUID().uuidString
+                let url = FileManager.default.temporaryDirectory.appending(path: name)
+                defer { try? FileManager.default.removeItem(at: url) }
+                do {
+                    try representation.data.write(to: url)
+                    try readAudio(at: url)
+                    break
+                } catch {
+                    duration = nil
+                    levels = []
+                }
+            }
         }
+    }
+
+    private static func isAudio(_ type: String) -> Bool {
+        type == "com.apple.cocoa.pasteboard.sound" || UTType(type)?.conforms(to: .audio) == true
+    }
+
+    private mutating func readAudio(at url: URL) throws {
         let file = try AVAudioFile(forReading: url)
+        guard file.processingFormat.sampleRate > 0 else { return }
         duration = Double(file.length) / file.processingFormat.sampleRate
         // Sampling a short stretch per bar keeps an hour-long recording as quick as a short one.
         let stride = file.length / Int64(Self.levelCount)
         guard stride > 0 else { return }
         let frames = AVAudioFrameCount(min(stride, 4096))
         guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames) else { return }
-        let peaks = try (0..<Self.levelCount).map { index -> Double in
-            file.framePosition = Int64(index) * stride
-            try file.read(into: buffer, frameCount: frames)
-            guard let samples = buffer.floatChannelData?[0] else { return 0 }
-            return Double((0..<Int(buffer.frameLength)).reduce(Float(0)) { max($0, abs(samples[$1])) })
+        let channelCount = Int(buffer.format.channelCount)
+        let isInterleaved = buffer.format.isInterleaved
+        let peaks = (0..<Self.levelCount).map { index -> Double in
+            do {
+                file.framePosition = Int64(index) * stride
+                try file.read(into: buffer, frameCount: frames)
+            } catch {
+                return 0
+            }
+            let frameLength = Int(buffer.frameLength)
+            guard frameLength > 0, let channels = buffer.floatChannelData else { return 0 }
+            var peak: Float = 0
+            if isInterleaved {
+                let samples = channels[0]
+                for i in 0..<(frameLength * channelCount) {
+                    let v = abs(samples[i])
+                    if v > peak { peak = v }
+                }
+            } else {
+                for channel in 0..<channelCount {
+                    let samples = channels[channel]
+                    for i in 0..<frameLength {
+                        let v = abs(samples[i])
+                        if v > peak { peak = v }
+                    }
+                }
+            }
+            return Double(peak)
         }
         let loudest = peaks.max() ?? 0
         levels = peaks.map { loudest > 0 ? $0 / loudest : 0 }
-    }
-}
-
-extension ClipContent.Item {
-    func data(for type: UTType) -> Data? {
-        switch self {
-        case .file(let url):
-            try? Data(contentsOf: url, options: .mappedIfSafe)
-        case .data(let representations):
-            representations.first {
-                UTType($0.type)?.conforms(to: type) == true || (type == .audio && $0.type == "com.apple.cocoa.pasteboard.sound")
-            }?.data
-        }
     }
 }

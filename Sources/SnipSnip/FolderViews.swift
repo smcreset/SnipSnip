@@ -72,12 +72,13 @@ struct FolderRow: View {
 
 /// Creates a folder, or changes one that exists.
 struct FolderEditor: View {
-    let library: Library
+    @Bindable var library: Library
     let folder: Folder?
     var onCreate: (Folder) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var color: FolderColor
+    @State private var isSaving = false
 
     init(library: Library, folder: Folder?, onCreate: @escaping (Folder) -> Void = { _ in }) {
         self.library = library
@@ -116,12 +117,14 @@ struct FolderEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(folder == nil ? "Create" : "Save") { save() }
                     .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(.accentFill)
-                    .disabled(isNameEmpty)
+                    .disabled(isNameEmpty || isSaving)
             }
             .controlSize(.large)
         }
         .padding(22)
         .frame(width: 350)
+        .alert("Something went wrong", isPresented: Binding($library.problem), presenting: library.problem) { _ in
+        } message: { Text($0) }
     }
 
     private func swatch(_ option: FolderColor) -> some View {
@@ -141,12 +144,21 @@ struct FolderEditor: View {
     }
 
     private func save() {
-        if let folder {
-            library.update(folder, name: name, color: color)
-        } else if let new = library.addFolder(name: name, color: color) {
-            onCreate(new)
+        isSaving = true
+        Task {
+            if let folder {
+                if await library.update(folder, name: name, color: color) {
+                    dismiss()
+                } else {
+                    isSaving = false
+                }
+            } else if let new = await library.addFolder(name: name, color: color) {
+                onCreate(new)
+                dismiss()
+            } else {
+                isSaving = false
+            }
         }
-        dismiss()
     }
 }
 

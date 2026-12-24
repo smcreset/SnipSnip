@@ -24,7 +24,7 @@ struct LibraryView: View {
                                 Button("Delete Folder…", systemImage: "trash", role: .destructive) { folderToDelete = folder }
                             }
                     }
-                    Button { library.folderEdit = .init() } label: {
+                    Button { library.requestNewFolder() } label: {
                         Label("New Folder", systemImage: "plus").foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
                     }
@@ -44,19 +44,28 @@ struct LibraryView: View {
         }
         .tint(.accent)
         .frame(minWidth: 760, minHeight: 440)
-        .task(id: library.query) { await library.followSnippets() }
+        .task(id: library.query) {
+            if !library.search.isEmpty {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+            }
+            await library.followSnippets()
+        }
         .task { await library.followTotal() }
         .task { await library.followFolders() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             library.refresh()
         }
-        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in library.refresh() }
+        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
+            let isVisible = NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
+            library.refresh(updateClock: isVisible)
+        }
         .sheet(isPresented: $library.isAdding) { AddSnippetView(library: library) }
         .sheet(item: $library.folderEdit) { FolderEditor(library: library, folder: $0.folder) }
         .confirmationDialog(
             "Delete the folder “\(folderToDelete?.name ?? "")”?", isPresented: Binding($folderToDelete), presenting: folderToDelete
         ) { folder in
-            Button("Delete Folder", role: .destructive) { library.delete(folder) }
+            Button("Delete Folder", role: .destructive) { Task { await library.delete(folder) } }
         } message: { _ in
             Text("Its snippets will stay in your library.")
         }
@@ -67,8 +76,16 @@ struct LibraryView: View {
         } message: { _ in
             Text("You can't undo this.")
         }
-        .alert("Something went wrong", isPresented: Binding($library.problem), presenting: library.problem) { _ in
+        .alert("Something went wrong", isPresented: mainWindowProblemBinding, presenting: library.problem) { _ in
         } message: { Text($0) }
+    }
+
+    private var mainWindowProblemBinding: Binding<Bool> {
+        Binding {
+            library.problem != nil && !library.isAdding && library.folderEdit == nil
+        } set: {
+            if !$0 { library.problem = nil }
+        }
     }
 
     private var grid: some View {
@@ -80,7 +97,9 @@ struct LibraryView: View {
                         .contextMenu {
                             Button("Copy", systemImage: "doc.on.doc") { Task { await library.copy(snippet) } }
                             Menu("Move to Folder", systemImage: "folder") {
-                                Picker("Folder", selection: Binding { snippet.folderID } set: { library.move([snippet.id], to: $0) }) {
+                                Picker("Folder", selection: Binding { snippet.folderID } set: { target in
+                                    Task { await library.move([snippet.id], to: target) }
+                                }) {
                                     Text("None").tag(Folder.ID?.none)
                                     ForEach(library.folders) { Text($0.name).tag(Folder.ID?.some($0.id)) }
                                 }
@@ -119,7 +138,7 @@ struct LibraryView: View {
             } description: {
                 Text("Drop files here, or add what's on your clipboard.")
             } actions: {
-                Button("Add Snippet") { library.isAdding = true }
+                Button("Add Snippet") { library.requestAddSnippet() }
             }
         } else if let folder = library.folder(library.currentFolder), folder.count == 0 {
             ContentUnavailableView("\(folder.name) is empty", systemImage: "folder",
@@ -135,7 +154,7 @@ struct LibraryView: View {
             KindPicker(kind: $library.kind)
         }
         ToolbarItem(placement: .primaryAction) {
-            Button { library.isAdding = true } label: {
+            Button { library.requestAddSnippet() } label: {
                 Label("Add Snippet", systemImage: "plus").labelStyle(.titleAndIcon)
             }
             .buttonStyle(.glassProminent)

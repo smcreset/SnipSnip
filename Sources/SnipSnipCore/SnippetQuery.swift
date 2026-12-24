@@ -9,12 +9,19 @@ public struct SnippetQuery: Hashable, Sendable {
     public var folder: Folder.ID?
     public var kind: SnippetKind?
     public var search: String
+    public var limit: Int?
+    public var offset: Int
 
-    public init(recentsOnly: Bool = false, folder: Folder.ID? = nil, kind: SnippetKind? = nil, search: String = "") {
+    public init(
+        recentsOnly: Bool = false, folder: Folder.ID? = nil, kind: SnippetKind? = nil, search: String = "",
+        limit: Int? = nil, offset: Int = 0
+    ) {
         self.recentsOnly = recentsOnly
         self.folder = folder
         self.kind = kind
         self.search = search
+        self.limit = limit
+        self.offset = offset
     }
 }
 

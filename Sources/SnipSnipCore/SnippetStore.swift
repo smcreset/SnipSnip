@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import Synchronization
 
 /// Saves snippets in a SQLite database, with files and large data beside it on disk.
 /// Safe to use from any thread. Call it off the main thread when adding large files.
@@ -9,9 +10,16 @@ public final class SnippetStore: Sendable {
     private static let longestStoredText = 100_000
     private static let previewTextLength = 400
 
+    private static let containsFolded = DatabaseFunction("containsFolded", argumentCount: 2, pure: true) { values in
+        guard let haystack = String.fromDatabaseValue(values[0]),
+              let needle = String.fromDatabaseValue(values[1]) else { return false }
+        return haystack.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+    }
+
     private let database: DatabasePool
     private let filesFolder: URL
     private let outgoingFolder: URL
+    private let lastDataVersion = Mutex<Int?>(nil)
 
     public static var defaultFolder: URL { .applicationSupportDirectory.appending(path: "SnipSnip") }
 
@@ -23,11 +31,17 @@ public final class SnippetStore: Sendable {
             try FileManager.default.createDirectory(
                 at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
-        database = try DatabasePool(path: folder.appending(path: "Snippets.sqlite").path)
+        var configuration = Configuration()
+        configuration.prepareDatabase { db in db.add(function: Self.containsFolded) }
+        database = try DatabasePool(path: folder.appending(path: "Snippets.sqlite").path, configuration: configuration)
         try Self.migrator.migrate(database)
+        let version = try database.writeWithoutTransaction { try Int.fetchOne($0, sql: "PRAGMA data_version") }
+        lastDataVersion.withLock { $0 = version }
+        removeOldOutgoingFiles()
+        removeOrphanedSnippetFolders()
     }
 
-    private static var migrator: DatabaseMigrator {
+    static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
         // Never edit a migration that has shipped; add another one.
         migrator.registerMigration("v1") { db in
@@ -77,46 +91,131 @@ public final class SnippetStore: Sendable {
             }
             try db.create(index: "snippet_on_folderId", on: "snippet", columns: ["folderId"])
         }
+        // Keep the default deferred foreign key checks: with foreign keys on, dropping the old
+        // snippet table would also delete every representation and preview.
+        migrator.registerMigration("v4") { db in
+            // Put previewText ahead of the full 100 KB text column (placed last) so list queries
+            // never traverse overflow pages to read byteCount, createdAt, folderId, or previewText.
+            if try db.tableExists("snippetSearch") {
+                try db.dropFTS5SynchronizationTriggers(forTable: "snippetSearch")
+                try db.drop(table: "snippetSearch")
+            }
+            try db.create(table: "new_snippet") { t in
+                t.primaryKey("id", .text)
+                t.column("title", .text).notNull()
+                t.column("kind", .text).notNull()
+                t.column("byteCount", .integer).notNull()
+                t.column("createdAt", .double).notNull()
+                t.column("folderId", .text).references("folder", onDelete: .setNull)
+                t.column("previewText", .text)
+                t.column("text", .text)
+            }
+            try db.execute(
+                sql: """
+                    INSERT INTO new_snippet (rowid, id, title, kind, byteCount, createdAt, folderId, previewText, text)
+                    SELECT rowid, id, title, kind, byteCount, createdAt, folderId, substr(text, 1, ?), text FROM snippet
+                    """,
+                arguments: [previewTextLength])
+            try db.drop(table: "snippet")
+            try db.rename(table: "new_snippet", to: "snippet")
+            try db.create(index: "snippet_on_createdAt", on: "snippet", columns: ["createdAt"])
+            try db.create(index: "snippet_on_folderId", on: "snippet", columns: ["folderId"])
+            try db.create(virtualTable: "snippetSearch", using: FTS5()) { t in
+                t.synchronize(withTable: "snippet")
+                t.tokenizer = .unicode61()
+                t.column("title")
+                t.column("text")
+            }
+        }
         return migrator
     }
 
     // MARK: Adding
 
     @discardableResult
-    public func add(_ content: ClipContent, title: String? = nil, folder folderID: Folder.ID? = nil, at date: Date = .now) throws -> Snippet {
-        let id = UUID()
-        let folder = folder(for: id)
+    public func add(
+        _ content: ClipContent, title: String? = nil, folder folderID: Folder.ID? = nil,
+        preview: SnippetPreview? = nil, at date: Date = .now
+    ) throws -> Snippet {
+        try add([content], title: title, folder: folderID, preview: preview, at: date)[0]
+    }
+
+    @discardableResult
+    public func add(
+        _ contents: [ClipContent], title: String? = nil, folder folderID: Folder.ID? = nil,
+        preview: SnippetPreview? = nil, at date: Date = .now
+    ) throws -> [Snippet] {
+        guard !contents.isEmpty else { return [] }
+        struct Prepared {
+            var snippet: Snippet
+            var fullText: String?
+            var rows: [Row]
+            var preview: SnippetPreview?
+            var folder: URL
+        }
+        var prepared: [Prepared] = []
+        prepared.reserveCapacity(contents.count)
         do {
-            // Files are saved before the database refers to them, so an interruption can leave
-            // an unused file behind but never a snippet with its content missing.
-            let rows = try save(content, in: folder)
-            let preview = SnippetPreview(of: content)
-            let text = content.plainText.map { String($0.prefix(Self.longestStoredText)) }
-            let title = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let snippet = Snippet(
-                id: id,
-                title: title.isEmpty ? content.defaultTitle : title,
-                kind: content.kind,
-                text: text.map { String($0.prefix(Self.previewTextLength)) },
-                byteCount: rows.reduce(0) { $0 + $1.size },
-                createdAt: date,
-                folderID: folderID)
+            let customTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            for (offset, content) in contents.enumerated() {
+                let id = UUID()
+                let snippetFolder = folder(for: id)
+                prepared.append(Prepared(
+                    snippet: Snippet(id: id, title: "", kind: .other, text: nil, byteCount: 0, createdAt: date, folderID: folderID),
+                    fullText: nil, rows: [], preview: nil, folder: snippetFolder))
+                // Files are saved before the database refers to them, so an interruption can leave
+                // an unused file behind but never a snippet with its content missing.
+                let rows = try save(content, in: snippetFolder)
+                let description = content.describe(maxTextLength: Self.longestStoredText)
+                let resolvedTitle = (contents.count == 1 && !customTitle.isEmpty) ? customTitle : description.title
+                let previewText = description.plainText.map { String($0.prefix(Self.previewTextLength)) }
+                let itemPreview: SnippetPreview? = if description.kind == .text || description.kind == .other {
+                    nil
+                } else if contents.count == 1, let preview {
+                    preview
+                } else {
+                    SnippetPreview(of: content)
+                }
+                let itemDate = contents.count == 1 ? date : date.addingTimeInterval(Double(offset) * 0.000_001)
+                prepared[prepared.count - 1] = Prepared(
+                    snippet: Snippet(
+                        id: id,
+                        title: resolvedTitle,
+                        kind: description.kind,
+                        text: previewText,
+                        byteCount: rows.reduce(0) { $0 + $1.size },
+                        createdAt: itemDate,
+                        folderID: folderID),
+                    fullText: description.plainText,
+                    rows: rows,
+                    preview: itemPreview,
+                    folder: snippetFolder)
+            }
             try database.write { db in
                 if let folderID { try Self.requireFolder(folderID, in: db) }
-                try db.execute(
-                    sql: "INSERT INTO snippet (id, title, kind, text, byteCount, createdAt, folderId) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    arguments: [id.uuidString, snippet.title, snippet.kind.rawValue, text,
-                                snippet.byteCount, date.timeIntervalSinceReferenceDate, folderID?.uuidString])
-                for row in rows {
+                for item in prepared {
+                    let snippet = item.snippet
                     try db.execute(
-                        sql: "INSERT INTO representation (snippetId, itemIndex, type, data, path) VALUES (?, ?, ?, ?, ?)",
-                        arguments: [id.uuidString, row.itemIndex, row.type, row.data, row.path])
+                        sql: """
+                            INSERT INTO snippet (id, title, kind, byteCount, createdAt, folderId, previewText, text)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                        arguments: [snippet.id.uuidString, snippet.title, snippet.kind.rawValue, snippet.byteCount,
+                                    snippet.createdAt.timeIntervalSinceReferenceDate, folderID?.uuidString,
+                                    snippet.text, item.fullText])
+                    for row in item.rows {
+                        try db.execute(
+                            sql: "INSERT INTO representation (snippetId, itemIndex, type, data, path) VALUES (?, ?, ?, ?, ?)",
+                            arguments: [snippet.id.uuidString, row.itemIndex, row.type, row.data, row.path])
+                    }
+                    if let itemPreview = item.preview {
+                        try Self.save(itemPreview, for: snippet.id, in: db)
+                    }
                 }
-                try Self.save(preview, for: id, in: db)
             }
-            return snippet
+            return prepared.map(\.snippet)
         } catch {
-            try? FileManager.default.removeItem(at: folder)
+            for item in prepared { Self.forceRemove(item.folder) }
             throw error
         }
     }
@@ -136,11 +235,11 @@ public final class SnippetStore: Sendable {
             let itemFolder = folder.appending(path: "\(index)")
             switch item {
             case .file(let source):
+                let resolved = ClipContent.resolveFile(source)
                 try files.createDirectory(at: itemFolder, withIntermediateDirectories: true)
-                let copy = itemFolder.appending(path: source.lastPathComponent)
-                // Resolve aliases first, or only the link would be saved.
-                try files.copyItem(at: source.resolvingSymlinksInPath(), to: copy)
-                rows.append(Row(itemIndex: index, path: "\(index)/\(source.lastPathComponent)", size: Self.size(of: copy)))
+                let copy = itemFolder.appending(path: resolved.lastPathComponent)
+                try files.copyItem(at: resolved, to: copy)
+                rows.append(Row(itemIndex: index, path: "\(index)/\(resolved.lastPathComponent)", size: Self.size(of: copy)))
             case .data(let representations):
                 for (number, representation) in representations.enumerated() {
                     var row = Row(itemIndex: index, type: representation.type, size: representation.data.count)
@@ -187,13 +286,25 @@ public final class SnippetStore: Sendable {
     }
 
     /// SQLite doesn't announce changes made by another program, such as the `snip` command.
+    /// Checks SQLite's `PRAGMA data_version` first so idle checks avoid starting transactions or rerunning queries.
     public func checkForOutsideChanges() throws {
-        try database.write { try $0.notifyChanges(in: .fullDatabase) }
+        try database.writeWithoutTransaction { db in
+            let current = try Int.fetchOne(db, sql: "PRAGMA data_version")
+            let changed = lastDataVersion.withLock { previous in
+                defer { previous = current }
+                return previous != nil && current != previous
+            }
+            guard changed else { return }
+            try db.inTransaction {
+                try db.notifyChanges(in: .fullDatabase)
+                return .commit
+            }
+        }
     }
 
     private static func fetch(_ query: SnippetQuery, in db: Database) throws -> [Snippet] {
         var conditions: [String] = []
-        var arguments: StatementArguments = [previewTextLength]
+        var arguments: StatementArguments = []
         if query.recentsOnly {
             conditions.append("rowid IN (SELECT rowid FROM snippet ORDER BY createdAt DESC, rowid DESC LIMIT ?)")
             arguments += [SnippetQuery.recentCount]
@@ -207,18 +318,42 @@ public final class SnippetStore: Sendable {
             arguments += [kind.rawValue]
         }
         let search = query.search.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let pattern = FTS5Pattern(matchingAllPrefixesIn: search) {
-            conditions.append("rowid IN (SELECT rowid FROM snippetSearch WHERE snippetSearch MATCH ?)")
-            arguments += [pattern]
-        } else if !search.isEmpty {
-            // Only symbols, which the index leaves out.
-            conditions.append("(instr(title, ?) OR instr(text, ?))")
-            arguments += [search, search]
+        if !search.isEmpty {
+            let pattern = FTS5Pattern(matchingAllPrefixesIn: search)
+            if let pattern {
+                conditions.append("rowid IN (SELECT rowid FROM snippetSearch WHERE snippetSearch MATCH ?)")
+                arguments += [pattern]
+            }
+            let symbolTokens = search.split(whereSeparator: \.isWhitespace).filter { token in
+                token.contains { !$0.isLetter && !$0.isNumber }
+            }
+            if !symbolTokens.isEmpty {
+                for token in symbolTokens {
+                    let needle = String(token)
+                    if needle.contains(where: \.isLetter) {
+                        conditions.append("(containsFolded(title, ?) OR containsFolded(text, ?))")
+                    } else {
+                        conditions.append("(instr(title, ?) > 0 OR instr(text, ?) > 0)")
+                    }
+                    arguments += [needle, needle]
+                }
+            } else if pattern == nil {
+                conditions.append("(instr(title, ?) > 0 OR instr(text, ?) > 0)")
+                arguments += [search, search]
+            }
         }
         let filter = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
+        var paging = ""
+        if let limit = query.limit {
+            paging = " LIMIT ? OFFSET ?"
+            arguments += [limit, max(0, query.offset)]
+        } else if query.offset > 0 {
+            paging = " LIMIT -1 OFFSET ?"
+            arguments += [query.offset]
+        }
         return try GRDB.Row.fetchAll(db, sql: """
-            SELECT id, title, kind, substr(text, 1, ?) AS text, byteCount, createdAt, folderId
-            FROM snippet \(filter) ORDER BY createdAt DESC, rowid DESC
+            SELECT id, title, kind, previewText AS text, byteCount, createdAt, folderId
+            FROM snippet \(filter) ORDER BY createdAt DESC, rowid DESC\(paging)
             """, arguments: arguments).compactMap(Self.snippet)
     }
 
@@ -249,50 +384,78 @@ public final class SnippetStore: Sendable {
         guard !rows.isEmpty else { throw SnippetError.notFound }
 
         var items: [ClipContent.Item] = []
+        var currentRepresentations: [ClipContent.Representation] = []
         var lastIndex: Int?
-        for row in rows {
-            let stored = try row.path.map { path -> URL in
-                let url = folder(for: id).appending(path: path)
-                guard FileManager.default.fileExists(atPath: url.path) else {
-                    throw SnippetError.fileMissing(url.lastPathComponent)
-                }
-                return url
+        func flushRepresentations() {
+            if !currentRepresentations.isEmpty {
+                items.append(.data(currentRepresentations))
+                currentRepresentations.removeAll(keepingCapacity: true)
             }
-            guard let type = row.type else {
-                guard let stored else { throw SnippetError.notFound }
-                lastIndex = row.itemIndex
-                guard let outgoing else {
-                    items.append(.file(stored))
+        }
+        do {
+            for row in rows {
+                let stored = try row.path.map { path -> URL in
+                    let url = folder(for: id).appending(path: path)
+                    guard FileManager.default.fileExists(atPath: url.path) else {
+                        throw SnippetError.fileMissing(url.lastPathComponent)
+                    }
+                    return url
+                }
+                guard let type = row.type else {
+                    flushRepresentations()
+                    guard let stored else { throw SnippetError.notFound }
+                    lastIndex = row.itemIndex
+                    guard let outgoing else {
+                        items.append(.file(stored))
+                        continue
+                    }
+                    let folder = outgoing.appending(path: "\(row.itemIndex)")
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    let copy = folder.appending(path: stored.lastPathComponent)
+                    try FileManager.default.copyItem(at: stored, to: copy)
+                    items.append(.file(copy))
                     continue
                 }
-                let folder = outgoing.appending(path: "\(row.itemIndex)")
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let copy = folder.appending(path: stored.lastPathComponent)
-                try FileManager.default.copyItem(at: stored, to: copy)
-                items.append(.file(copy))
-                continue
+                if lastIndex != row.itemIndex { flushRepresentations() }
+                let data = try stored.map { try Data(contentsOf: $0, options: .mappedIfSafe) } ?? row.data ?? Data()
+                currentRepresentations.append(ClipContent.Representation(type: type, data: data))
+                lastIndex = row.itemIndex
             }
-            let data = try stored.map { try Data(contentsOf: $0, options: .mappedIfSafe) } ?? row.data ?? Data()
-            let representation = ClipContent.Representation(type: type, data: data)
-            if lastIndex == row.itemIndex, case .data(let existing) = items.last {
-                items[items.count - 1] = .data(existing + [representation])
-            } else {
-                items.append(.data([representation]))
-            }
-            lastIndex = row.itemIndex
+            flushRepresentations()
+            return try ClipContent(items: items)
+        } catch {
+            if let outgoing { Self.forceRemove(outgoing) }
+            throw error
         }
-        return try ClipContent(items: items)
     }
 
-    /// Runs only when the clipboard is about to be replaced, so a file that is still on it is safe.
+    /// Runs on launch and when the clipboard is about to be replaced, so a file still in use is safe.
     private func removeOldOutgoingFiles() {
         let folders = (try? FileManager.default.contentsOfDirectory(
             at: outgoingFolder, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        let cutoff = Date.now.addingTimeInterval(-86_400)
         for folder in folders {
             let created = (try? folder.resourceValues(forKeys: [.creationDateKey]))?.creationDate
-            if let created, created < .now.addingTimeInterval(-86_400) {
-                try? FileManager.default.removeItem(at: folder)
+            if let created, created < cutoff {
+                Self.forceRemove(folder)
             }
+        }
+    }
+
+    /// Cleans up snippet file folders left behind by an interrupted add or delete in a previous session.
+    private func removeOrphanedSnippetFolders() {
+        let folders = (try? FileManager.default.contentsOfDirectory(
+            at: filesFolder, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        let cutoff = Date.now.addingTimeInterval(-3_600)
+        let candidates = folders.filter {
+            ((try? $0.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .now) < cutoff
+        }
+        guard !candidates.isEmpty,
+              let known = try? database.read({ try Set(String.fetchAll($0, sql: "SELECT id FROM snippet")) }) else {
+            return
+        }
+        for candidate in candidates where !known.contains(candidate.lastPathComponent) {
+            Self.forceRemove(candidate)
         }
     }
 
@@ -373,20 +536,40 @@ public final class SnippetStore: Sendable {
 
     /// Loads the saved preview, or makes and saves it for a snippet that has none yet.
     public func preview(of id: Snippet.ID) throws -> SnippetPreview {
-        let saved = try database.read { db in
-            try GRDB.Row.fetchOne(db, sql: "SELECT * FROM preview WHERE snippetId = ?", arguments: [id.uuidString]).map { row in
+        enum Lookup {
+            case missing
+            case empty
+            case saved(SnippetPreview)
+            case needsGeneration
+        }
+        let lookup = try database.read { db -> Lookup in
+            guard let rawKind = try String.fetchOne(db, sql: "SELECT kind FROM snippet WHERE id = ?", arguments: [id.uuidString]) else {
+                return .missing
+            }
+            let kind = SnippetKind(rawValue: rawKind) ?? .other
+            if kind == .text || kind == .other { return .empty }
+            if let row = try GRDB.Row.fetchOne(db, sql: "SELECT * FROM preview WHERE snippetId = ?", arguments: [id.uuidString]) {
                 var preview = SnippetPreview()
                 preview.image = row["image"]
                 preview.pageCount = row["pageCount"]
                 preview.duration = row["duration"]
                 preview.levels = (row["levels"] as Data? ?? Data()).map { Double($0) / 255 }
-                return preview
+                return .saved(preview)
             }
+            return .needsGeneration
         }
-        if let saved { return saved }
-        let preview = SnippetPreview(of: try load(id, filesInto: nil))
-        try database.write { try Self.save(preview, for: id, in: $0) }
-        return preview
+        switch lookup {
+        case .missing:
+            throw SnippetError.notFound
+        case .empty:
+            return SnippetPreview()
+        case .saved(let saved):
+            return saved
+        case .needsGeneration:
+            let preview = SnippetPreview(of: try load(id, filesInto: nil))
+            try database.write { try Self.save(preview, for: id, in: $0) }
+            return preview
+        }
     }
 
     private static func save(_ preview: SnippetPreview, for id: Snippet.ID, in db: Database) throws {
@@ -404,7 +587,27 @@ public final class SnippetStore: Sendable {
             try db.execute(sql: "DELETE FROM snippet WHERE id = ?", arguments: [id.uuidString])
             guard db.changesCount > 0 else { throw SnippetError.notFound }
         }
-        try? FileManager.default.removeItem(at: folder(for: id))
+        Self.forceRemove(folder(for: id))
+    }
+
+    /// Removes a file or directory tree even when copied folders have read-only permissions.
+    private static func forceRemove(_ url: URL) {
+        let files = FileManager.default
+        if (try? files.removeItem(at: url)) != nil { return }
+        guard files.fileExists(atPath: url.path) else { return }
+        makeWritable(url)
+        try? files.removeItem(at: url)
+    }
+
+    private static func makeWritable(_ url: URL) {
+        let files = FileManager.default
+        let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        try? files.setAttributes([.posixPermissions: isDirectory ? 0o700 : 0o600, .immutable: false], ofItemAtPath: url.path)
+        guard isDirectory,
+              let children = try? files.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            return
+        }
+        for child in children { makeWritable(child) }
     }
 
     private func folder(for id: Snippet.ID) -> URL { filesFolder.appending(path: id.uuidString) }

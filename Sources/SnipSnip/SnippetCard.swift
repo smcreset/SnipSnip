@@ -8,9 +8,9 @@ struct SnippetCard: View {
     @State private var preview: CardPreview?
 
     var body: some View {
+        let currentPreview = preview ?? library.cachedPreview(of: snippet.id)
         VStack(spacing: 0) {
-            PreviewArea(kind: snippet.kind, title: snippet.title, text: snippet.text,
-                        preview: preview ?? library.cachedPreview(of: snippet.id))
+            PreviewArea(kind: snippet.kind, title: snippet.title, text: snippet.text, preview: currentPreview)
                 .frame(height: 126)
             VStack(alignment: .leading, spacing: 4) {
                 Text(snippet.title).font(.headline).lineLimit(1)
@@ -18,7 +18,7 @@ struct SnippetCard: View {
                     .truncationMode(snippet.text == nil ? .middle : .tail).help(snippet.title)
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(snippet.details(pageCount: preview?.details.pageCount, now: library.now))
+                        Text(snippet.details(pageCount: currentPreview?.pageCount, now: library.now))
                         // Always takes up its line, so cards in and out of folders line up.
                         HStack(spacing: 5) {
                             if let folder = library.folder(snippet.folderID) {
@@ -38,10 +38,11 @@ struct SnippetCard: View {
         }
         .background(Color(nsColor: .controlBackgroundColor))
         .clipShape(.rect(cornerRadius: 16))
+        .contentShape(.rect(cornerRadius: 16))
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.separator) }
         .shadow(color: .black.opacity(0.06), radius: 4, y: 2)
         .task(id: snippet.id) {
-            guard snippet.kind != .text else { return }
+            guard snippet.kind != .text, snippet.kind != .other else { return }
             preview = await library.preview(of: snippet.id)
         }
     }
@@ -71,6 +72,13 @@ struct CopyButton: View {
 }
 
 extension Snippet {
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.dateTimeStyle = .named
+        formatter.unitsStyle = .short
+        return formatter
+    }()
+
     /// For example "Image, 2 min. ago". Passing the time keeps the age current while a list is open.
     func details(pageCount: Int?, now: Date) -> String {
         let kind = switch kind {
@@ -81,10 +89,7 @@ extension Snippet {
         case .other: byteCount.formatted(.byteCount(style: .file))
         }
         guard now.timeIntervalSince(createdAt) >= 60 else { return "\(kind), now" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.dateTimeStyle = .named
-        formatter.unitsStyle = .short
-        return "\(kind), \(formatter.localizedString(for: createdAt, relativeTo: now))"
+        return "\(kind), \(Self.relativeFormatter.localizedString(for: createdAt, relativeTo: now))"
     }
 }
 
@@ -96,11 +101,14 @@ struct PreviewArea: View {
     let preview: CardPreview?
 
     var body: some View {
-        Rectangle().fill(.quinary).overlay(alignment: kind == .pdf ? .top : .center) { content }.clipped()
+        Rectangle().fill(.quinary).overlay(alignment: kind == .pdf ? .top : .center) { content }
+            .clipped()
+            .contentShape(.rect)
             .accessibilityHidden(true)
     }
 
     @ViewBuilder private var content: some View {
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let image = preview?.image {
             if kind == .pdf {
                 Image(decorative: image, scale: 1).resizable().scaledToFit()
@@ -108,20 +116,25 @@ struct PreviewArea: View {
             } else {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
             }
-        } else if let levels = preview?.details.levels, !levels.isEmpty {
+        } else if let levels = preview?.levels, !levels.isEmpty {
             waveform(levels)
-        } else if kind == .text, let text {
+        } else if kind == .text, !trimmedText.isEmpty {
             HStack(alignment: .top, spacing: 11) {
-                if let color = Color(hexCode: text) {
+                if let color = Color(hexCode: trimmedText) {
                     RoundedRectangle(cornerRadius: 9).fill(color).frame(width: 34, height: 34)
                 }
-                Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
+                Text(trimmedText)
                     .font(.system(size: 13)).lineSpacing(2)
             }
             .padding(14)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else if kind == .other || preview != nil {
-            Image(nsImage: Self.icon(kind: kind, title: title)).resizable().scaledToFit().frame(width: 64, height: 64)
+        } else if kind == .other || kind == .text || preview != nil {
+            VStack(spacing: 6) {
+                Image(nsImage: Self.icon(kind: kind, title: title)).resizable().scaledToFit().frame(width: 64, height: 64)
+                if kind == .audio, let duration = preview?.duration {
+                    durationLabel(duration)
+                }
+            }
         }
     }
 
@@ -132,12 +145,16 @@ struct PreviewArea: View {
                     Capsule().fill(.accent).frame(maxWidth: 3).frame(height: max(3, 44 * levels[index]))
                 }
             }
-            if let duration = preview?.details.duration {
-                Text(Duration.seconds(duration), format: .time(pattern: duration < 3600 ? .minuteSecond : .hourMinuteSecond))
-                    .font(.callout).monospacedDigit()
+            if let duration = preview?.duration {
+                durationLabel(duration)
             }
         }
         .padding(.horizontal, 16)
+    }
+
+    private func durationLabel(_ duration: Double) -> some View {
+        Text(Duration.seconds(duration), format: .time(pattern: duration < 3600 ? .minuteSecond : .hourMinuteSecond))
+            .font(.callout).monospacedDigit()
     }
 
     static func icon(kind: SnippetKind, title: String) -> NSImage {

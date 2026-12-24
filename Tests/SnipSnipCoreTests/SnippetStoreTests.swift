@@ -1,6 +1,16 @@
 import AppKit
 import Testing
+import UniformTypeIdentifiers
 @testable import SnipSnipCore
+
+private final class DummyPromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { "a.png" }
+    func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
 
 /// Each test gets its own folder and its own clipboard, never the user's.
 @MainActor
@@ -191,6 +201,70 @@ final class SnippetStoreTests {
         pasteboard.clearContents()
         #expect(throws: SnippetError.nothingToAdd) { try ClipContent(pasteboard: pasteboard) }
         #expect(throws: SnippetError.nothingToAdd) { try ClipContent(text: "") }
+    }
+
+    @Test func promisedFilesAreRefusedOrStripped() throws {
+        let delegate = DummyPromiseDelegate()
+        let provider = NSFilePromiseProvider(fileType: UTType.png.identifier, delegate: delegate)
+        pasteboard.clearContents()
+        pasteboard.writeObjects([provider])
+        #expect(throws: SnippetError.nothingToAdd) { try ClipContent(pasteboard: pasteboard) }
+
+        put([[(.init("com.apple.NSFilePromiseItemMetaData"), Data([1, 2, 3])), (.string, Data("kept".utf8))]])
+        let result = try roundTrip()
+        #expect(result == [["public.utf8-plain-text": Data("kept".utf8)]])
+    }
+
+    @Test func symlinksAndFinderAliasesKeepTargetKindAndText() throws {
+        let real = try makeFile("target.txt", Data("inside target".utf8))
+        let symlink = folder.appending(path: "link_without_ext")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: real)
+        let alias = folder.appending(path: "target_alias")
+        let bookmark = try real.bookmarkData(options: .suitableForBookmarkFile, includingResourceValuesForKeys: nil, relativeTo: nil)
+        try URL.writeBookmarkData(bookmark, to: alias)
+
+        for url in [symlink, alias] {
+            let snippet = try store.add(ClipContent(files: [url]))
+            #expect(snippet.kind == .text)
+            #expect(snippet.text == "inside target")
+            #expect(snippet.title == "target.txt")
+            guard case .file(let out) = try store.content(of: snippet.id).items.first else {
+                Issue.record("Expected file item")
+                continue
+            }
+            #expect(try String(contentsOf: out, encoding: .utf8) == "inside target")
+        }
+    }
+
+    @Test func nonUTF8TextFilesAreIndexed() throws {
+        let utf16 = try #require("café notes".data(using: .utf16))
+        let file = try makeFile("utf16.txt", utf16)
+        let snippet = try store.add(ClipContent(files: [file]))
+        #expect(snippet.kind == .text)
+        #expect(snippet.text == "café notes")
+        #expect(try store.snippets(SnippetQuery(search: "cafe")).map(\.id) == [snippet.id])
+    }
+
+    @Test func readOnlyDirectoriesDeleteCleanly() throws {
+        let roDir = folder.appending(path: "readonly_dir")
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        try Data("locked".utf8).write(to: roDir.appending(path: "inner.txt"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path) }
+
+        let snippet = try store.add(ClipContent(files: [roDir]))
+        #expect(try storedFiles().count == 1)
+        try store.delete(snippet.id)
+        #expect(try storedFiles().isEmpty)
+    }
+
+    @Test func batchAddAndPaginationWork() throws {
+        let contents = try ["one", "two", "three"].map { try ClipContent(text: $0) }
+        let saved = try store.add(contents)
+        #expect(saved.count == 3)
+        #expect(try store.snippets(SnippetQuery(limit: 1, offset: 0)).map(\.title) == ["three"])
+        #expect(try store.snippets(SnippetQuery(limit: 1, offset: 1)).map(\.title) == ["two"])
+        #expect(try store.snippets(SnippetQuery(limit: 2, offset: 1)).map(\.title) == ["two", "one"])
     }
 
     @Test func addingFromManyTasksAtOnceKeepsEverything() async throws {
